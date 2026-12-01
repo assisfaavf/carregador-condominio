@@ -14,7 +14,7 @@ const pino = require("pino");
 const pinoHttp = require("pino-http");
 const config = require("./config");
 
-const { getDeviceShadow, getDeviceLogs, sendCommands } = require("./tuya_api");
+const { getDeviceOnline, getDeviceShadow, getDeviceLogs, sendCommands } = require("./tuya_api");
 const pgDb = require("./db/pg");
 const usersRepo = require("./repositories/usersRepo");
 const addressesRepo = require("./repositories/addressesRepo");
@@ -2082,13 +2082,16 @@ async function stopSessionFlow({ running, station, finalStatus: suppliedFinalSta
 async function buildLivePayload(stationId) {
   const station = await getStationForOperation(stationId, true);
   if (!station) return null;
-  const tariffPerKwh = await getTariffPerKwh();
+  const [tariffPerKwh, online] = await Promise.all([
+    getTariffPerKwh(),
+    getDeviceOnline(station.tuya_device_id).catch(() => null),
+  ]);
 
   let status = null;
   let telemetryError = null;
 
   try {
-    status = await getDeviceShadow(station.tuya_device_id);
+    if (online !== false) status = await getDeviceShadow(station.tuya_device_id);
   } catch (error) {
     telemetryError = String(error?.message || error);
   }
@@ -2171,6 +2174,7 @@ async function buildLivePayload(stationId) {
 
   return {
     success: true,
+    online,
     telemetry_unavailable: telemetryError != null,
     telemetry_error: telemetryError,
     station: {
