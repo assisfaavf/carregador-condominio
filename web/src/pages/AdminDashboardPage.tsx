@@ -62,10 +62,11 @@ type CurrentSessionsResponse = {
 type LiveResponse = {
   success: boolean
   session_id?: number | null
+  online?: boolean | null
   telemetry_unavailable?: boolean
   telemetry_error?: string | null
   charging?: boolean
-  vehicleConnected?: boolean
+  vehicleConnected?: boolean | null
   workState?: string | null
   connectionState?: string | null
   switch?: boolean | null
@@ -148,11 +149,19 @@ function getStationShortLabel(station: AdminStation) {
 }
 
 function getChargerStateMeta(live: LiveResponse | null) {
-  if (!live || live.telemetry_unavailable) {
+  if (live?.online === false) {
     return {
       label: 'Desconectado',
       className: 'bg-red-500/10 text-red-400 ring-red-400/20',
       accentClassName: 'text-red-400',
+    }
+  }
+
+  if (!live || live.online === null || live.telemetry_unavailable) {
+    return {
+      label: 'Status indisponível',
+      className: 'bg-slate-500/10 text-slate-300 ring-slate-400/20',
+      accentClassName: 'text-slate-400',
     }
   }
 
@@ -197,7 +206,7 @@ function getOccupancyMeta(isOccupied: boolean) {
 }
 
 function isStationOffline(live: LiveResponse | null) {
-  return !live || live.telemetry_unavailable === true
+  return !live || live.online === false || live.online === null || live.telemetry_unavailable === true
 }
 
 function isChargingOrOn(live: LiveResponse | null) {
@@ -205,8 +214,8 @@ function isChargingOrOn(live: LiveResponse | null) {
 }
 
 function isVehicleConnected(live: LiveResponse | null) {
-  if (!live || live.telemetry_unavailable) return null
-  if (typeof live.vehicleConnected === 'boolean') return live.vehicleConnected
+  if (isStationOffline(live) || !live) return null
+  if (live.vehicleConnected !== undefined) return live.vehicleConnected
   if (!live.connectionState) return null
   return live.connectionState !== 'controlpi_12v'
 }

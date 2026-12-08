@@ -128,6 +128,10 @@ requisições que usam o banco (incluindo `/health/db`), trabalho de sessão,
 leituras durante a carga, transições de conexão/carga para Web Push e retentativas
 pendentes podem acordar o compute. `/health` responde apenas pelo processo HTTP.
 Se o provedor suspender o backend, o polling da Tuya pausa até a retomada.
+Na retomada, o backend consulta até sete dias do histórico de cada estação ativa,
+respeitando a data do cadastro. A recuperação periódica acessa o PostgreSQL
+quando encontra uma recarga encerrada com avanço no contador de energia.
+Recargas recuperadas ficam disponíveis para revisão antes da cobrança.
 
 O build do frontend precisa de mais memória que o processo em runtime. Se a Dado
 limitar também o ambiente de compilação, ajuste os recursos de build ou publique

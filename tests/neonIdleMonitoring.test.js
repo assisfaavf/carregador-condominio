@@ -232,6 +232,42 @@ test('watchdog, conciliação e Push ociosos: dez minutos de Tuya a cada 5 s e z
   assert.equal(db.calls.length - startupQueries, 0);
 });
 
+test('histórico externo recupera duas recargas próximas sem duplicá-las nem manter o banco acordado', postgres, async (t) => {
+  const db = await database(t);
+  const charger = await station(db);
+  const clock = fakeClock();
+  const device = fakeTuya(clock);
+  const base = clock.now + 150000;
+  const entries = {
+    work_state: [[-130, 'charger_charging'], [-60, 'charger_end'], [-55, 'charger_free'],
+      [0, 'charger_charging'], [79, 'charger_end'], [84, 'charger_free'],
+      [399, 'charger_insert'], [400, 'charger_charging'], [630, 'charger_end'], [660, 'charger_free']],
+    forward_energy_total: [[-131, 31429], [-61, 33933], [-59, 33933], [-1, 33933], [78, 33952],
+      [80, 33952], [399, 33952], [629, 38603], [631, 38603]],
+    charge_energy_once: [[-62, 2504], [77, 19], [628, 4651]],
+  };
+  device.getDeviceLogs = async (_id, { code, startTime, endTime }) => ({ result: { logs: (entries[code] ?? [])
+    .map(([offset, value]) => ({ event_time: base + offset * 1000, value }))
+    .filter(({ event_time }) => event_time >= startTime && event_time <= endTime) } });
+  await db.query(`INSERT INTO sessions (station_id, status, origin, start_time, end_time, start_energy_total, end_energy_total, energy_kwh)
+    VALUES ($1, 'done', 'program', $2, $3, 314.29, 339.33, 25.04)`,
+  [charger.id, new Date(base - 132000), new Date(base - 50000)]);
+  await clock.advance(880);
+  const listSessions = () => db.query('SELECT * FROM sessions WHERE station_id=$1 ORDER BY start_time', [charger.id]);
+  await backend({ db, clock, device }).startBackgroundJobs();
+  const rows = await listSessions();
+  assert.deepEqual(rows.map(row => [row.origin, row.status, Number(row.energy_kwh), row.needs_review]), [
+    ['program', 'done', 25.04, false], ['external', 'done', 0.19, true], ['external', 'done', 46.51, true],
+  ]);
+
+  clock.clearIntervals();
+  await backend({ db, clock, device }).startBackgroundJobs();
+  assert.deepEqual((await listSessions()).map(({ id }) => id), rows.map(({ id }) => id));
+  const before = db.calls.length;
+  await clock.advance(600);
+  assert.equal(db.calls.length, before);
+});
+
 test('cache acompanha cadastro, edição, ativação e desativação pelas rotas administrativas', postgres, async (t) => {
   const db = await database(t);
   const user = await administrator(db);

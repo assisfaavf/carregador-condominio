@@ -14,7 +14,7 @@ const pino = require("pino");
 const pinoHttp = require("pino-http");
 const config = require("./config");
 
-const { getDeviceShadow, getDeviceLogs, sendCommands } = require("./tuya_api");
+const { getDeviceOnline, getDeviceShadow, getDeviceLogs, sendCommands } = require("./tuya_api");
 const pgDb = require("./db/pg");
 const usersRepo = require("./repositories/usersRepo");
 const addressesRepo = require("./repositories/addressesRepo");
@@ -24,6 +24,8 @@ const energyReadingsRepo = require("./repositories/energyReadingsRepo");
 const { reconcile, billingReady } = require("./services/energyValidation");
 const { sessionPresentation } = require("./services/sessionPresentation");
 const { sessionErrors } = require('./services/sessionErrors');
+const { createExternalSessionHistory } = require('./services/externalSessionHistory');
+const { vehicleConnection } = require('./services/pushTelemetry');
 const authSessions = require('./services/authSessions');
 const { createAdminPush } = require('./services/adminPush');
 const chargingClientsRepo = require("./repositories/chargingClientsRepo");
@@ -256,6 +258,7 @@ const USER_LIST_MAX_LIMIT = 200;
 const STATION_MIN_CURRENT_A = 6;
 const STATION_MAX_CURRENT_A = 32;
 const runningSessionMonitor = new Map();
+const lastWatchdogReading = new Map();
 const monitoredStations = new Map();
 const monitoredSessions = new Map();
 const startingSessions = new Set();
@@ -264,6 +267,7 @@ const pendingEnds = new Map();
 const endedDuringStartup = new Set();
 const reconciliationQueue = new Map();
 let monitoringLoaded = false;
+let loadMonitoringAfter = 0;
 
 function cacheStation(station) {
   monitoredStations.set(String(station.id), station);
@@ -278,9 +282,11 @@ function forgetSession(session) {
   const key = String(session.station_id);
   if (monitoredSessions.get(key)?.id === session.id) monitoredSessions.delete(key);
   runningSessionMonitor.delete(session.id);
+  lastWatchdogReading.delete(session.id);
   pendingEnds.delete(session.id);
 }
 const externalSessionBaselineCache = new Map();
+const recordedExternalStarts = new WeakMap();
 const totalPowerTrendCache = new Map();
 let sessionWatchdogRunning = false;
 
@@ -586,8 +592,8 @@ async function resolveTotalPowerTrend(deviceId, charging) {
   return powerKw;
 }
 
-function decodePhaseA(statusData) {
-  const dp = findDp(statusData, "phase_a");
+function decodePhase(statusData, code = "phase_a") {
+  const dp = findDp(statusData, code);
   if (typeof dp?.value !== "string" || !dp.value) return null;
 
   try {
@@ -608,7 +614,9 @@ function decodePhaseA(statusData) {
 }
 
 function pickPowerKwFromStatus(statusData) {
-  const phaseA = decodePhaseA(statusData);
+  const totalKw = measuredTotalPowerKw(statusData);
+  if (totalKw != null) return totalKw;
+  const phaseA = decodePhase(statusData);
   if (phaseA?.powerKw != null) return phaseA.powerKw;
 
   const raw =
@@ -622,8 +630,16 @@ function pickPowerKwFromStatus(statusData) {
   return raw / 1000;
 }
 
+function measuredTotalPowerKw(statusData) {
+  if (!findDp(statusData, "phase_b") && !findDp(statusData, "phase_c")) return null;
+  const total = readDpNumber(statusData, "power_total");
+  if (total != null && total >= 0) return total / 1000;
+  const phases = ["phase_a", "phase_b", "phase_c"].map(code => decodePhase(statusData, code));
+  return phases.every(Boolean) ? phases.reduce((sum, phase) => sum + phase.powerKw, 0) : null;
+}
+
 function pickCurrentAFromStatus(statusData) {
-  const phaseA = decodePhaseA(statusData);
+  const phaseA = decodePhase(statusData);
   if (phaseA?.currentA != null) return phaseA.currentA;
 
   return (
@@ -904,9 +920,9 @@ function diagnoseStartFailure(statusData) {
   const sw = findDp(statusData, "switch")?.value ?? null;
   const currentSet = readDpNumber(statusData, "charge_cur_set");
   const flow = hasEffectiveChargingFlow(statusData);
-  const connected = Boolean(connectionState && connectionState !== "controlpi_12v");
+  const connected = vehicleConnection(connectionState, workState);
 
-  if (!connected) {
+  if (connected === false) {
     return {
       reasonCode: "vehicle_not_connected",
       reasonMessage: "Carro nao detectado pelo carregador (cabo/plug/estado do veiculo).",
@@ -1980,23 +1996,26 @@ function computeNeedsReview(energyOnce, energyFromTotal, energyKwh) {
 
 async function persistEnergyReading(sessionId, status, source = 'watchdog') {
   if (!status) return;
-  const codes = ['forward_energy_total', 'charge_energy_once', 'phase_a', 'work_state', 'charge_status', 'charging_state', 'switch', 'connection_state'];
+  const codes = ['forward_energy_total', 'charge_energy_once', 'phase_a', 'phase_b', 'phase_c', 'power_total', 'work_state', 'charge_status', 'charging_state', 'switch', 'connection_state'];
   const raw = {};
   for (const code of codes) { const dp = findDp(status, code); if (dp) raw[code] = { value: dp.value, time: dp.time ?? null }; }
-  const phase = decodePhaseA(status);
+  const sample = source === 'watchdog' ? JSON.stringify(raw) : null;
+  if (sample != null && (sample === '{}' || lastWatchdogReading.get(sessionId) === sample)) return;
+  const phase = decodePhase(status);
   const workState = findDp(status, 'work_state')?.value ?? null;
   await energyReadingsRepo.record(sessionId, {
     observed_at: phase?.observedAt || new Date().toISOString(),
     source,
     total_kwh: scale2ToKwh(readDpNumber(status, 'forward_energy_total')),
     once_kwh: scale2ToKwh(readDpNumber(status, 'charge_energy_once')),
-    power_kw: phase?.observedAt ? phase.powerKw : null,
+    power_kw: phase?.observedAt ? measuredTotalPowerKw(status) ?? phase.powerKw : null,
     current_a: pickCurrentAFromStatus(status),
     voltage_v: phase?.voltageV ?? null,
     work_state: workState,
     charging: isActivelyCharging(workState, findDp(status, 'switch')?.value),
     raw_fields: raw,
   });
+  if (sample != null) lastWatchdogReading.set(sessionId, sample);
 }
 
 async function recoverHistoricalReadings(session, station, endTime = Date.now()) {
@@ -2007,7 +2026,7 @@ async function recoverHistoricalReadings(session, station, endTime = Date.now())
       const time = Number(entry.event_time);
       if (!Number.isFinite(time) || time < startTime || time > endTime) continue;
       const status = { result: [{ code, value: entry.value, time }] };
-      const phase = decodePhaseA(status);
+      const phase = decodePhase(status);
       await energyReadingsRepo.record(session.id, {
         observed_at: new Date(time).toISOString(), source: 'tuya_history',
         total_kwh: code === 'forward_energy_total' ? scale2ToKwh(entry.value) : null,
@@ -2125,13 +2144,16 @@ async function reviseEnergy(sessionId, actorId, patch, reason) {
 async function buildLivePayload(stationId) {
   const station = await getStationForOperation(stationId, true);
   if (!station) return null;
-  const tariffPerKwh = await getTariffPerKwh();
+  const [tariffPerKwh, online] = await Promise.all([
+    getTariffPerKwh(),
+    getDeviceOnline(station.tuya_device_id).catch(() => null),
+  ]);
 
   let status = null;
   let telemetryError = null;
 
   try {
-    status = await getDeviceShadow(station.tuya_device_id);
+    if (online !== false) status = await getDeviceShadow(station.tuya_device_id);
   } catch (error) {
     telemetryError = String(error?.message || error);
   }
@@ -2140,16 +2162,17 @@ async function buildLivePayload(stationId) {
   const connectionState = findDp(status, "connection_state")?.value || null;
   const sw = findDp(status, "switch")?.value ?? false;
   const charging = isActivelyCharging(workState, sw);
-  const vehicleConnected = Boolean(connectionState && connectionState !== "controlpi_12v");
+  const vehicleConnected = vehicleConnection(connectionState, workState);
   const currentSet = readDpNumber(status, "charge_cur_set");
   const totalKwh = scale2ToKwh(readDpNumber(status, "forward_energy_total"));
   const totalKwhRounded = totalKwh != null ? round2(totalKwh) : null;
-  const phaseA = decodePhaseA(status);
+  const phaseA = decodePhase(status);
+  const measuredPower = measuredTotalPowerKw(status);
   const currentA = pickCurrentAFromStatus(status);
   let totalPowerTrendKw = null;
   let phaseDetectionError = null;
   try {
-    totalPowerTrendKw = await resolveTotalPowerTrend(station.tuya_device_id, charging);
+    if (measuredPower == null) totalPowerTrendKw = await resolveTotalPowerTrend(station.tuya_device_id, charging);
   } catch (error) {
     phaseDetectionError = String(error?.message || error);
   }
@@ -2158,12 +2181,15 @@ async function buildLivePayload(stationId) {
   const powerRatio = phasePowerKw > 0 && totalPowerTrendKw > 0
     ? totalPowerTrendKw / phasePowerKw
     : null;
-  const detectedPhaseCount = powerRatio != null && powerRatio >= 2 && powerRatio <= 4.5
+  const measuredPhaseCount = measuredPower == null ? null : ["phase_a", "phase_b", "phase_c"].map(code => decodePhase(status, code))
+    .filter(phase => phase?.powerKw > 0).length || null;
+  const detectedPhaseCount = measuredPhaseCount ?? (powerRatio != null && powerRatio >= 2 && powerRatio <= 4.5
     ? 3
-    : (powerRatio != null && powerRatio >= 0.5 && powerRatio < 2 ? 1 : null);
-  let powerKw = phasePowerKw != null
+    : (powerRatio != null && powerRatio >= 0.5 && powerRatio < 2 ? 1 : null));
+  const phaseDetectionSource = measuredPhaseCount ? "phase_measurements" : detectedPhaseCount ? "energy_total_trend" : null;
+  let powerKw = measuredPower ?? (phasePowerKw != null
     ? phasePowerKw * (detectedPhaseCount || 1)
-    : pickPowerKwFromStatus(status);
+    : pickPowerKwFromStatus(status));
 
   const running = await sessionsRepo.getRunningByStation(station.id);
   let runningSession = null;
@@ -2214,6 +2240,7 @@ async function buildLivePayload(stationId) {
 
   return {
     success: true,
+    online,
     telemetry_unavailable: telemetryError != null,
     telemetry_error: telemetryError,
     station: {
@@ -2234,7 +2261,7 @@ async function buildLivePayload(stationId) {
       current_a: currentA != null ? round2(currentA) : null,
       detected_phase_count: detectedPhaseCount,
       phase_detection_ratio: powerRatio != null ? round2(powerRatio) : null,
-      phase_detection_source: detectedPhaseCount ? "energy_total_trend" : null,
+      phase_detection_source: phaseDetectionSource,
       phase_detection_error: phaseDetectionError,
       total_power_trend_kw: totalPowerTrendKw != null ? round2(totalPowerTrendKw) : null,
       observed_at: phaseA?.observedAt || null,
@@ -2259,7 +2286,7 @@ async function buildLivePayload(stationId) {
     currentA: currentA != null ? round2(currentA) : null,
     phaseCount: detectedPhaseCount,
     phaseDetectionRatio: powerRatio != null ? round2(powerRatio) : null,
-    phaseDetectionSource: detectedPhaseCount ? "energy_total_trend" : null,
+    phaseDetectionSource,
     phaseDetectionError,
     totalPowerTrendKw: totalPowerTrendKw != null ? round2(totalPowerTrendKw) : null,
     telemetryObservedAt: phaseA?.observedAt || null,
@@ -2291,12 +2318,9 @@ async function detectExternalSession(station, status) {
   const workState = findDp(status, "work_state")?.value || null;
   const sw = findDp(status, "switch")?.value ?? false;
   if (!isActivelyCharging(workState, sw)) return;
-
-  const existing = await sessionsRepo.getRunningByStation(station.id);
-  if (existing) {
-    cacheSession(existing);
-    return;
-  }
+  const timestamps = ['phase_a', 'power_total', 'forward_energy_total', 'work_state']
+    .map(code => Number(findDp(status, code)?.time)).filter(time => Number.isFinite(time) && time > 0);
+  if (timestamps.length && Date.now() - Math.max(...timestamps) > 120000) return;
 
   const totalKwh = scale2ToKwh(readDpNumber(status, "forward_energy_total"));
   const external = await resolveExternalSessionEnergy(
@@ -2305,14 +2329,22 @@ async function detectExternalSession(station, status) {
     true
   );
   if (external.energyKwh == null || !external.startedAt || totalKwh == null) return;
+  if (recordedExternalStarts.get(station) === external.startedAt) return;
+  if (external.energyKwh === 0 && !hasEffectiveChargingFlow(status).ok) return;
+
+  const existing = await sessionsRepo.getRunningByStation(station.id);
+  if (existing) {
+    cacheSession(existing);
+    return;
+  }
 
   const startEnergyTotal = Math.max(0, totalKwh - external.energyKwh);
   const duplicate = await sessionsRepo.findExternalNearStart({
     station_id: station.id,
     start_time: external.startedAt,
-    start_energy_total: startEnergyTotal,
   });
   if (duplicate) {
+    recordedExternalStarts.set(station, external.startedAt);
     appLogger.info({
       existing_session_id: duplicate.id,
       station_id: station.id,
@@ -2352,6 +2384,7 @@ async function detectExternalSession(station, status) {
   });
 
   cacheSession(session);
+  recordedExternalStarts.set(station, external.startedAt);
   appLogger.info({
     session_id: session.id,
     station_id: station.id,
@@ -2364,7 +2397,11 @@ async function runSessionWatchdogTick() {
   sessionWatchdogRunning = true;
 
   try {
-    if (!monitoringLoaded) await loadMonitoring();
+    if (!monitoringLoaded) {
+      if (Date.now() < loadMonitoringAfter) return;
+      loadMonitoringAfter = Date.now() + 60000;
+      await loadMonitoring();
+    }
 
     const stations = new Map([...monitoredStations].filter(([, station]) => station.is_active));
     for (const [key, session] of monitoredSessions) {
@@ -2441,11 +2478,16 @@ async function runSessionWatchdogTick() {
   }
 }
 
+const MAX_RECONCILIATION_ATTEMPTS = 2;
 const RECONCILIATION_FILTER = `s.status='done' AND s.reconciliation->>'status' IN ('pending','inconclusive')
   AND COALESCE(s.reconciliation->>'manual','false') <> 'true'
+  AND COALESCE(s.reconciliation->>'history_recovered','false') <> 'true'
+  AND COALESCE((s.reconciliation->>'automatic_attempts')::integer,0) < ${MAX_RECONCILIATION_ATTEMPTS}
   AND s.start_time >= NOW() - INTERVAL '7 days'`;
 const RECONCILIATION_DELAY_MS = 5 * 60 * 1000;
-const needsReconciliation = (validation) => !validation.manual && ['pending', 'inconclusive'].includes(validation.status);
+const needsReconciliation = (validation) => !validation.manual && !validation.history_recovered
+  && (validation.automatic_attempts ?? 0) < MAX_RECONCILIATION_ATTEMPTS
+  && ['pending', 'inconclusive'].includes(validation.status);
 
 async function loadMonitoring() {
   const [stations, sessions, pending] = await Promise.all([
@@ -2467,6 +2509,7 @@ async function loadMonitoring() {
   }
   monitoringLoaded = true;
   endedDuringStartup.clear();
+  appLogger.info({ active_stations: stations.filter(station => station.is_active).length }, '[watchdog] Monitoramento Tuya iniciado.');
 }
 
 let reconciliationRetryRunning = false;
@@ -2488,6 +2531,7 @@ function startReconciliationRetries() {
         return;
       }
       const attempted = new Date().toISOString();
+      const automaticAttempts = (session.reconciliation.automatic_attempts ?? 0) + 1;
       const endBound = new Date(session.reconciliation.end_detected_at || session.end_time).getTime();
       try {
         if (Number.isFinite(endBound)) await recoverHistoricalReadings(session, session, endBound);
@@ -2505,13 +2549,17 @@ function startReconciliationRetries() {
         }
         const validation = { ...reconcile(session, await energyReadingsRepo.list(id), config.energyValidation),
           end_detected_at: session.reconciliation.end_detected_at, end_time_source: verifiedEndTime ? 'tuya_history' : session.reconciliation.end_time_source,
-          end_time_uncertain: verifiedEndTime ? false : session.reconciliation.end_time_uncertain, last_attempt_at: attempted };
+          end_time_uncertain: verifiedEndTime ? false : session.reconciliation.end_time_uncertain,
+          last_attempt_at: attempted, automatic_attempts: automaticAttempts };
         await reviseEnergy(id, null, { reconciliation: validation, verified_end_time: verifiedEndTime }, 'Nova tentativa após indisponibilidade ou dados insuficientes.');
         if (!needsReconciliation(validation)) reconciliationQueue.delete(id);
       } catch (error) {
-        await pgDb.query(`UPDATE sessions SET reconciliation=jsonb_set(reconciliation, '{last_attempt_at}', to_jsonb($2::text))
+        await pgDb.query(`UPDATE sessions SET reconciliation=reconciliation || $2::jsonb
           WHERE id=$1 AND reconciliation->>'status' IN ('pending','inconclusive')
-            AND COALESCE(reconciliation->>'manual','false') <> 'true'`, [id, attempted]);
+            AND COALESCE(reconciliation->>'manual','false') <> 'true'
+            AND COALESCE(reconciliation->>'history_recovered','false') <> 'true'`,
+        [id, { last_attempt_at: attempted, automatic_attempts: automaticAttempts }]);
+        if (automaticAttempts >= MAX_RECONCILIATION_ATTEMPTS) reconciliationQueue.delete(id);
         appLogger.warn({ session_id: id }, 'Conciliação pendente: histórico Tuya ainda indisponível.');
       }
     } catch (error) { appLogger.warn('Falha na nova tentativa de concilia??o.'); }
@@ -2520,14 +2568,44 @@ function startReconciliationRetries() {
   timer.unref();
 }
 
+const externalHistory = createExternalSessionHistory({ getDeviceLogs, clock: () => Date.now(), save: async (station, periods) => {
+  if (monitoredStations.get(String(station.id)) !== station) return;
+  const tariffPerKwh = await getTariffPerKwh();
+  const { inserted, completed } = await sessionsRepo.saveRecoveredExternalSessions(station, periods, tariffPerKwh);
+  for (const session of completed) {
+    forgetSession(session);
+    reconciliationQueue.delete(session.id);
+  }
+  if (inserted.length || completed.length) {
+    appLogger.info({ station_id: station.id, inserted, completed: completed.map(({ id }) => id) },
+      '[watchdog] Recargas recuperadas do histórico Tuya.');
+  }
+} });
+
+let externalHistoryRunning = false;
+async function runExternalHistoryTick() {
+  if (!monitoringLoaded || externalHistoryRunning) return;
+  externalHistoryRunning = true;
+  try {
+    await Promise.all([...monitoredStations.values()].filter(station => station.is_active).map(async (station) => {
+      try { await externalHistory.recover(station); }
+      catch (error) { appLogger.warn({ err: error, station_id: station.id }, '[watchdog] Falha ao recuperar histórico externo.'); }
+    }));
+  } finally {
+    externalHistoryRunning = false;
+  }
+}
+
 function startBackgroundJobs() {
   const watchdogTimer = setInterval(runSessionWatchdogTick, SESSION_WATCHDOG_INTERVAL_MS);
   watchdogTimer.unref();
   startReconciliationRetries();
+  const historyTimer = setInterval(runExternalHistoryTick, 60000);
+  historyTimer.unref();
   const pushTimer = setInterval(adminPush.tick, 15000);
   pushTimer.unref();
 
-  return Promise.all([runSessionWatchdogTick(), adminPush.tick()]);
+  return Promise.all([runSessionWatchdogTick().then(runExternalHistoryTick), adminPush.tick()]);
 }
 
 async function stopSessionAsAdmin(body) {

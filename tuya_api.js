@@ -215,6 +215,13 @@ async function getDeviceStatus(deviceId) {
   ));
 }
 
+async function getDeviceOnline(deviceId) {
+  const response = await runWithTokenAndRetry((token) => tuyaRequest({
+    method: "GET", path: `/v1.0/iot-03/devices/${deviceId}`, token,
+  }));
+  return typeof response.result?.online === "boolean" ? response.result.online : null;
+}
+
 async function getDeviceShadow(deviceId) {
   return runWithTokenAndRetry((token) => (
     tuyaRequest({
@@ -250,4 +257,4 @@ async function sendCommands(deviceId, commands) {
   ));
 }
 
-module.exports = { getDeviceStatus, getDeviceShadow, getDeviceLogs, sendCommands };
+module.exports = { getDeviceStatus, getDeviceOnline, getDeviceShadow, getDeviceLogs, sendCommands };

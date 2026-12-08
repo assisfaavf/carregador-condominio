@@ -222,7 +222,7 @@ async function getById(sessionId, tx) {
   return mapSessionRow(rows[0]);
 }
 
-async function findExternalNearStart({ station_id, start_time, start_energy_total }, tx) {
+async function findExternalNearStart({ station_id, start_time }, tx) {
   const db = getExecutor(tx);
   const rows = await db.query(
     `
@@ -257,26 +257,69 @@ async function findExternalNearStart({ station_id, start_time, start_energy_tota
         station_id = $1
         AND origin = 'external'
         AND status IN ('running', 'done')
-        AND (
-          ($2::timestamptz IS NOT NULL AND start_time BETWEEN ($2::timestamptz - INTERVAL '10 minutes') AND ($2::timestamptz + INTERVAL '10 minutes'))
-          OR (
-            $3::numeric IS NOT NULL
-            AND start_energy_total IS NOT NULL
-            AND ABS(start_energy_total - $3::numeric) <= 0.05
-            AND start_time >= NOW() - INTERVAL '72 hours'
-          )
-        )
+        AND (start_time = $2 OR (start_time < $2 AND end_time > $2))
       ORDER BY start_time DESC, id DESC
       LIMIT 1
     `,
-    [
-      station_id,
-      start_time ?? null,
-      start_energy_total == null ? null : start_energy_total,
-    ]
+    [station_id, start_time]
   );
 
   return mapSessionRow(rows[0]);
+}
+
+async function saveRecoveredExternalSessions(station, periods, tariffPerKwh) {
+  return pgDb.withTransaction(async (tx) => {
+    const [active] = await tx.query(`SELECT id FROM stations
+      WHERE id=$1 AND tuya_device_id=$2 AND is_active FOR NO KEY UPDATE`, [station.id, station.tuya_device_id]);
+    if (!active) return { inserted: [], completed: [] };
+
+    const inserted = [];
+    const completed = [];
+    for (const period of periods) {
+      const validation = {
+        status: 'inconclusive', history_recovered: true, end_time_source: 'tuya_history',
+        end_time_uncertain: false, counter_kwh: period.energyKwh, once_kwh: period.onceKwh,
+        proposed_kwh: period.energyKwh, reconciled_kwh: null, issues: ['incomplete_coverage'],
+      };
+      const [running] = await tx.query(`SELECT id, tariff_per_kwh,
+          FLOOR(EXTRACT(EPOCH FROM ($3::timestamptz - start_time)))::integer AS seconds FROM sessions
+        WHERE station_id=$1 AND status='running' AND start_time < $3
+          AND start_time BETWEEN $2::timestamptz - INTERVAL '2 minutes' AND $2::timestamptz + INTERVAL '2 minutes'
+          AND start_energy_total = $4::numeric FOR UPDATE`,
+      [station.id, period.startTime, period.endTime, period.startKwh]);
+      if (running) {
+        const tariff = running.tariff_per_kwh ?? tariffPerKwh;
+        const session = await finishSession(running.id, {
+          status: 'done', end_time: period.endTime, duration_seconds: running.seconds,
+          end_energy_total: period.endKwh, energy_kwh: period.energyKwh, energy_once: period.onceKwh,
+          energy_source: 'total_delta', tariff_per_kwh: tariff, needs_review: true, reconciliation: validation,
+          price_calculated: Math.round(period.energyKwh * Number(tariff) * 100) / 100,
+        }, tx);
+        if (session) {
+          await tx.query(`INSERT INTO session_revisions (session_id, action, before_values, after_values, reason)
+            VALUES ($1,'physical_end','{}'::jsonb,$2,'Encerramento recuperado do histórico Tuya.')`, [running.id, validation]);
+          completed.push(session);
+        }
+        continue;
+      }
+      const [row] = await tx.query(`INSERT INTO sessions
+        (station_id, status, start_time, end_time, duration_seconds, start_energy_total, end_energy_total,
+         energy_kwh, energy_once, energy_source, tariff_per_kwh, price_calculated, origin,
+         authorization_method, detected_at, notes, needs_review, reconciliation)
+        SELECT $1, 'done', $2, $3, FLOOR(EXTRACT(EPOCH FROM ($3::timestamptz - $2::timestamptz)))::integer,
+          $4, $5, $6, $7, 'total_delta', $8, ROUND($6::numeric * $8::numeric, 2), 'external', 'unknown',
+          NOW(), 'Recarga externa recuperada do histórico Tuya.', TRUE, $9
+        WHERE NOT EXISTS (
+          SELECT 1 FROM sessions s WHERE s.station_id=$1 AND s.status IN ('running','done')
+            AND (s.start_time=$2 OR (s.start_time < $3 AND (s.end_time > $2 OR s.status='running'))
+              OR (s.end_time IS NULL AND s.start_time BETWEEN $2::timestamptz - INTERVAL '2 minutes' AND $2::timestamptz + INTERVAL '2 minutes'
+                AND ABS(s.start_energy_total - $4::numeric) <= 0.05))
+        ) RETURNING id`, [station.id, period.startTime, period.endTime, period.startKwh, period.endKwh,
+        period.energyKwh, period.onceKwh, tariffPerKwh, validation]);
+      if (row) inserted.push(row.id);
+    }
+    return { inserted, completed };
+  });
 }
 
 async function recoverRecentlyEndedProgramSession({ station_id, start_time, start_energy_total }, tx) {
@@ -801,6 +844,7 @@ module.exports = {
   getRunningByUser,
   getById,
   findExternalNearStart,
+  saveRecoveredExternalSessions,
   recoverRecentlyEndedProgramSession,
   createRunning,
   finishSession,
