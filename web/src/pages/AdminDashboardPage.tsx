@@ -66,7 +66,7 @@ type LiveResponse = {
   telemetry_unavailable?: boolean
   telemetry_error?: string | null
   charging?: boolean
-  vehicleConnected?: boolean
+  vehicleConnected?: boolean | null
   workState?: string | null
   connectionState?: string | null
   switch?: boolean | null
@@ -215,7 +215,7 @@ function isChargingOrOn(live: LiveResponse | null) {
 
 function isVehicleConnected(live: LiveResponse | null) {
   if (isStationOffline(live) || !live) return null
-  if (typeof live.vehicleConnected === 'boolean') return live.vehicleConnected
+  if (live.vehicleConnected !== undefined) return live.vehicleConnected
   if (!live.connectionState) return null
   return live.connectionState !== 'controlpi_12v'
 }

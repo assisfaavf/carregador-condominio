@@ -216,13 +216,9 @@ async function getDeviceStatus(deviceId) {
 }
 
 async function getDeviceOnline(deviceId) {
-  const response = await runWithTokenAndRetry((token) => (
-    tuyaRequest({
-      method: "GET",
-      path: `/v1.0/iot-03/devices/${deviceId}`,
-      token,
-    })
-  ));
+  const response = await runWithTokenAndRetry((token) => tuyaRequest({
+    method: "GET", path: `/v1.0/iot-03/devices/${deviceId}`, token,
+  }));
   return typeof response.result?.online === "boolean" ? response.result.online : null;
 }
 
